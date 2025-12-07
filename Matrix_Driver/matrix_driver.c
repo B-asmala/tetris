@@ -1,9 +1,9 @@
-#define F_CPU 16000000UL
 #include <avr/io.h>
 #include <util/delay.h>
 #include <avr/interrupt.h>
 #include <stdint.h>
 
+#define F_CPU 16000000UL
 #define I2C_ADDR 0x08
 
 typedef struct {
