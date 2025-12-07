@@ -1,11 +1,17 @@
+#define F_CPU 16000000UL
 #include <avr/io.h>
 #include <util/delay.h>
+#include <avr/interrupt.h>
+#include <stdint.h>
+
+#define I2C_ADDR 0x08
 
 typedef struct {
     volatile uint8_t *ddr;
     volatile uint8_t *port;
     uint8_t pin;
 } Pin;
+
 
 /* ---------------- BINARY HELPERS ---------------- */
 uint8_t reverse_byte(uint8_t b) {
@@ -61,8 +67,12 @@ Pin col_pins[8] = {
 };
 
 /* ---------------- FRAME BUFFER ---------------- */
+
 /* Each bit = pixel (1 = ON) */
-uint8_t fb[8] = { 0b00111100, 0b01000010, 0b10100101, 0b10000001, 0b10100101, 0b10011001, 0b01000010, 0b00111100 };
+uint8_t fb[8] = {0};
+volatile uint8_t fb_index = 0;
+volatile uint8_t refresh_row = 0;
+volatile uint8_t refresh_flag = 0;
 
 /* ---------------- PIN HELPERS ---------------- */
 
@@ -91,6 +101,14 @@ void matrix_init() {
         pin_high(row_pins[i]);   // row off
         pin_low(col_pins[i]);    // column off
     }
+
+    //init timer
+    TCCR0A = (1 << WGM01);           // CTC mode
+    TCCR0B = (1 << CS02);            // 256 prescaler
+    OCR0A = 180;
+    TIMSK0 = (1 << OCIE0A);          // enable compare match interrupt
+    
+    sei(); // enable global interrupts
 }
 
 void matrix_set_pixel(uint8_t r, uint8_t c, uint8_t on) {
@@ -102,39 +120,73 @@ void matrix_set_pixel(uint8_t r, uint8_t c, uint8_t on) {
 }
 
 
-void matrix_refresh() {
-    for (uint8_t r = 0; r < 8; r++) {
 
-        // Turn all rows OFF
-        for (uint8_t rr = 0; rr < 8; rr++)
-            pin_high(row_pins[rr]);
+ISR(TIMER0_COMPA_vect) {
+    refresh_flag = 1;               // just mark that a row needs refresh
+    refresh_row++;
+    if(refresh_row >= 8) refresh_row = 0;
+}
 
-        // Turn all columns OFF
-        for (uint8_t c = 0; c < 8; c++)
-            pin_low(col_pins[c]);
+// ----- I2C (TWI) -----
+void TWI_init_slave(uint8_t address) {
+    TWAR = (address << 1);           // Set slave address
+    TWCR = (1<<TWEN) | (1<<TWIE) | (1<<TWEA); // Enable TWI, interrupt, ACK
+    sei();                            // Global interrupts
+}
 
-        // Activate this row (LOW = ON)
-        pin_low(row_pins[r]);
+ISR(TWI_vect) {
+    switch (TWSR & 0xF8) {
 
-        // Light each column (i noticed they are reversed on the matrix, maybe its the connection, anyway just reverse the byte)
-        uint8_t rowdata = reverse_byte(fb[r]);
-        for (uint8_t c = 0; c < 8; c++) {
-            if (rowdata & (1 << c))
-                pin_high(col_pins[c]);
-        }
+    case 0x60:  // SLA+W received
+        fb_index = 0;
+        TWCR = (1<<TWINT)|(1<<TWEA)|(1<<TWEN)|(1<<TWIE);
+        break;
 
-        _delay_us(500); // time ON for this row
+    case 0x80:  // data received
+        if (fb_index < 8)
+            fb[fb_index++] = TWDR;
+        TWCR = (1<<TWINT)|(1<<TWEA)|(1<<TWEN)|(1<<TWIE);
+        break;
+
+    case 0xA0:  // STOP received
+        TWCR = (1<<TWINT)|(1<<TWEA)|(1<<TWEN)|(1<<TWIE);
+        break;
+
+    default:
+        TWCR = (1<<TWINT)|(1<<TWEA)|(1<<TWEN)|(1<<TWIE);
+        break;
     }
 }
 
-/* ---------------- MAIN TEST ---------------- */
+
+/* ---------------- MAIN ---------------- */
 
 int main() {
     matrix_init();
+    TWI_init_slave(I2C_ADDR);
 
 
     while (1) {
-        matrix_refresh(); // must run forever
-    }
-}
+        // Handle row refresh
+        if(refresh_flag) {
+            refresh_flag = 0;
 
+            // Turn off all rows
+            for (uint8_t rr = 0; rr < 8; rr++) pin_high(row_pins[rr]);
+            // Turn off all columns
+            for (uint8_t c = 0; c < 8; c++) pin_low(col_pins[c]);
+
+            // Activate the row
+            pin_low(row_pins[refresh_row]);
+
+            // Light columns for this row
+            uint8_t rowdata = reverse_byte(fb[refresh_row]);
+            for (uint8_t c = 0; c < 8; c++)
+                if (rowdata & (1 << c))
+                    pin_high(col_pins[c]);
+        }
+
+        
+    }
+
+}
